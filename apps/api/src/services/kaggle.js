@@ -143,7 +143,7 @@ export async function getVPSKernelStatus(runnerIdOrSessionKey) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function buildDevBoxScript(runnerId, initialSessionKey, userId, plan, config = {}) {
-    const apiUrl = (process.env.API_URL || 'https://absoracloud.onrender.com').replace(/\/+$/, '');
+    const apiUrl = (process.env.API_URL || 'https://absoracloud-test.onrender.com').replace(/\/+$/, '');
     const secret = process.env.WORKER_SECRET || '';
     const timeoutS = Number(config.timeout_seconds) || 14400;
     const capacity = Number(config.capacity) || 2;
@@ -451,7 +451,7 @@ sys.exit(0)
 }
 
 export function buildVPSScript(runnerId, initialSessionKey, userId, plan, config = {}) {
-    const apiUrl = (process.env.API_URL || 'https://absoracloud.onrender.com').replace(/\/+$/, '');
+    const apiUrl = (process.env.API_URL || 'https://absoracloud-test.onrender.com').replace(/\/+$/, '');
     const secret = process.env.WORKER_SECRET || '';
     const timeoutS = Number(config.timeout_seconds) || 14400;
     const capacity = Number(config.capacity) || 4;

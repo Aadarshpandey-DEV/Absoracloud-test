@@ -4,7 +4,7 @@ export function isOriginAllowed(origin, allowedOriginsOverride = null, isProd = 
 
   const defaultOrigins = [
     'https://absoracloud.qzz.io',
-    'https://absoracloud.onrender.com'
+    'https://absoracloud-test.onrender.com'
   ];
   if (process.env.APP_DOMAIN) {
     const custom = process.env.APP_DOMAIN.startsWith('http')

@@ -5,6 +5,6 @@
   "buildCommand": null,
   "outputDirectory": "apps/web",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "https://absoracloud.onrender.com/$1" }
+    { "source": "/api/(.*)", "destination": "https://absoracloud-test.onrender.com/$1" }
   ]
 }

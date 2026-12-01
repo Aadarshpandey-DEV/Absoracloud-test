@@ -15,7 +15,7 @@ services:
       - key: APP_DOMAIN
         value: absoracloud.qzz.io
       - key: API_URL
-        value: https://absoracloud.onrender.com
+        value: https://absoracloud-test.onrender.com
       - key: JWT_SECRET
         sync: false
       - key: WORKER_SECRET
@@ -110,6 +110,6 @@ services:
       - key: NVIDIA_MODEL
         sync: false
       - key: PUBLIC_URL
-        value: https://absoracloud.onrender.com
+        value: https://absoracloud-test.onrender.com
       - key: GPU_WEEKLY_LIMIT_HOURS
         sync: false

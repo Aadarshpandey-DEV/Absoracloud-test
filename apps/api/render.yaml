@@ -14,7 +14,7 @@ services:
       - key: APP_DOMAIN
         value: absoracloud.qzz.io
       - key: API_URL
-        value: https://absoracloud.onrender.com
+        value: https://absoracloud-test.onrender.com
       - key: JWT_SECRET
         sync: false
       - key: WORKER_SECRET
