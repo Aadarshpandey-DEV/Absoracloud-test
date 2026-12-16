@@ -115,5 +115,7 @@ services:
         sync: false
       - key: PUBLIC_URL
         value: https://absoracloud-test.onrender.com
+      - key: ALLOWED_ORIGINS
+        value: https://absoracloud-test-web.vercel.app,https://absoracloud-test.onrender.com
       - key: GPU_WEEKLY_LIMIT_HOURS
         sync: false
