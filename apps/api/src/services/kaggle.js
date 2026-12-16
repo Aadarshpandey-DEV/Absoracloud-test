@@ -4,7 +4,6 @@
 //   • VPS     — Kaggle CPU-only kernels (no GPU)
 
 import crypto from 'node:crypto';
-import WebSocket from 'ws';
 
 const KAGGLE_API = 'https://www.kaggle.com/api/v1';
 const KAGGLE_WEB = 'https://www.kaggle.com';
@@ -169,14 +168,27 @@ async function runCodeViaJupyterWs({ jupyterUrl, jupyterToken, cookie, scriptTex
     const msgId = crypto.randomUUID();
     const sessionId = crypto.randomUUID();
 
+    let WsClient = globalThis.WebSocket;
+    let wsOptions = undefined;
+    try {
+        const wsMod = await import('ws');
+        WsClient = wsMod.default || wsMod.WebSocket || WsClient;
+        wsOptions = { headers: { Cookie: cookie } };
+    } catch (_) {
+        // Node 22+/24+ provides globalThis.WebSocket natively
+    }
+    if (!WsClient) {
+        throw new Error('No WebSocket implementation available');
+    }
+
     await new Promise((resolve, reject) => {
-        const ws = new WebSocket(wsUrl, { headers: { Cookie: cookie } });
+        const ws = wsOptions ? new WsClient(wsUrl, wsOptions) : new WsClient(wsUrl);
         const timeout = setTimeout(() => {
             ws.close();
             reject(new Error('Jupyter WebSocket execute_request timed out'));
         }, 20_000);
 
-        ws.on('open', () => {
+        const onOpen = () => {
             ws.send(JSON.stringify({
                 header: {
                     msg_id: msgId,
@@ -197,11 +209,14 @@ async function runCodeViaJupyterWs({ jupyterUrl, jupyterToken, cookie, scriptTex
                 },
                 channel: 'shell',
             }));
-        });
+        };
 
-        ws.on('message', (raw) => {
+        const onMessage = (evOrRaw) => {
             try {
-                const msg = JSON.parse(raw.toString());
+                const rawText = typeof evOrRaw === 'string'
+                    ? evOrRaw
+                    : (evOrRaw?.data !== undefined ? String(evOrRaw.data) : evOrRaw.toString());
+                const msg = JSON.parse(rawText);
                 if (msg?.parent_header?.msg_id === msgId) {
                     if (msg.msg_type === 'execute_input' || (msg.msg_type === 'status' && msg.content?.execution_state === 'busy')) {
                         clearTimeout(timeout);
@@ -210,12 +225,22 @@ async function runCodeViaJupyterWs({ jupyterUrl, jupyterToken, cookie, scriptTex
                     }
                 }
             } catch (_) {}
-        });
+        };
 
-        ws.on('error', (err) => {
+        const onError = (err) => {
             clearTimeout(timeout);
-            reject(err);
-        });
+            reject(err instanceof Error ? err : new Error(err?.message || 'WebSocket connection error'));
+        };
+
+        if (typeof ws.on === 'function') {
+            ws.on('open', onOpen);
+            ws.on('message', onMessage);
+            ws.on('error', onError);
+        } else {
+            ws.addEventListener('open', onOpen);
+            ws.addEventListener('message', onMessage);
+            ws.addEventListener('error', onError);
+        }
     });
 
     return { kernelId: kernel.id, jupyterUrl };
