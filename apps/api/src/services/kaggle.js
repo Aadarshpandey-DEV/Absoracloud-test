@@ -1,9 +1,13 @@
-// ── Kaggle API Integration ──
+// ── Kaggle API & Interactive Notebook Integration ──
 // Powers both services:
 //   • DevBox  — Kaggle GPU kernels (T4×2) or CPU
 //   • VPS     — Kaggle CPU-only kernels (no GPU)
 
+import crypto from 'node:crypto';
+import WebSocket from 'ws';
+
 const KAGGLE_API = 'https://www.kaggle.com/api/v1';
+const KAGGLE_WEB = 'https://www.kaggle.com';
 
 function getAuth() {
     const username = process.env.KAGGLE_USERNAME;
@@ -27,29 +31,258 @@ export function buildKernelSlug(service, runnerId) {
 /**
  * Triggers a Kaggle GPU/CPU kernel for a DevBox IDE session.
  */
-export async function triggerKaggleKernel(sessionKey, userId, plan, config = {}) {
-    const { username, authHeader } = getAuth();
-    const runnerId = config.runner_id || `devbox-runner-${sessionKey.slice(-8)}`;
-    const kernelSlug = buildKernelSlug('devbox', runnerId);
-    const isGpu = config.runtime !== 'cpu';
 
-    const kernelPush = {
-        slug: `${username}/${kernelSlug}`,
-        newTitle: `AbsoraCloud DevBox Pool — ${runnerId}`,
-        text: buildDevBoxScript(runnerId, sessionKey, userId, plan, config),
-        language: 'python',
-        kernelType: 'script',
-        isPrivate: true,
-        enableGpu: isGpu,
-        enable_gpu: isGpu,
-        enableInternet: true,
-        enable_internet: true,
+// ─────────────────────────────────────────────────────────────────────────────
+// INTERACTIVE NOTEBOOK SESSION (Start Session + Run All via Jupyter WebSocket)
+// ─────────────────────────────────────────────────────────────────────────────
+
+function buildNotebookIpynb(scriptText) {
+    return JSON.stringify({
+        nbformat: 4,
+        nbformat_minor: 5,
+        metadata: {
+            kernelspec: {
+                display_name: 'Python 3',
+                language: 'python',
+                name: 'python3',
+            },
+            language_info: { name: 'python' },
+        },
+        cells: [
+            {
+                cell_type: 'code',
+                execution_count: null,
+                id: crypto.randomUUID().slice(0, 8),
+                metadata: {},
+                outputs: [],
+                source: String(scriptText || '').split('\n').map((line, i, arr) =>
+                    i < arr.length - 1 ? `${line}\n` : line
+                ),
+            },
+        ],
+    });
+}
+
+function extractXsrfToken(cookieHeader, setCookieHeader = '') {
+    const combined = `${cookieHeader}; ${setCookieHeader}`;
+    const match = combined.match(/XSRF-TOKEN=([^;\s]+)/i);
+    return match ? decodeURIComponent(match[1]) : '';
+}
+
+async function getKaggleWebHeaders(cookie) {
+    const res = await fetch(`${KAGGLE_WEB}/api/i/users.UsersService/GetCurrentUser`, {
+        method: 'POST',
+        headers: {
+            'Cookie': cookie,
+            'Content-Type': 'application/json',
+            'Origin': KAGGLE_WEB,
+            'Referer': `${KAGGLE_WEB}/`,
+        },
+        body: '{}',
+    });
+    const setCookie = res.headers.get('set-cookie') || '';
+    const xsrf = extractXsrfToken(cookie, setCookie);
+    return {
+        'Cookie': cookie,
+        'Content-Type': 'application/json',
+        'Origin': KAGGLE_WEB,
+        'Referer': `${KAGGLE_WEB}/`,
+        ...(xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
     };
+}
+
+async function startInteractiveSession({ username, kernelSlug, isGpu, cookie }) {
+    const headers = await getKaggleWebHeaders(cookie);
+    const fullSlug = `${username}/${kernelSlug}`;
+
+    const startRes = await fetch(`${KAGGLE_WEB}/api/i/kernels.KernelsService/StartKernelSession`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+            kernelSlug: fullSlug,
+            accelerator: isGpu ? 'GPU_TESLA_T4_X2' : 'NONE',
+            enableInternet: true,
+        }),
+    });
+
+    if (!startRes.ok) {
+        const text = await startRes.text().catch(() => '');
+        throw new Error(`StartKernelSession failed (${startRes.status}): ${text.slice(0, 300)}`);
+    }
+
+    const startData = await startRes.json().catch(() => ({}));
+    let session = startData.kernelSession || startData;
+
+    // Poll until Jupyter proxy URL & auth token are ready (max ~90s)
+    for (let attempt = 1; attempt <= 30; attempt++) {
+        const jupyterUrl = session?.url || session?.jupyterUrl || session?.proxyUrl;
+        const jupyterToken = session?.token || session?.authToken || '';
+        const state = String(session?.status || session?.state || '').toUpperCase();
+
+        if (jupyterUrl && (!state || state === 'RUNNING' || state === 'IDLE' || state === 'READY')) {
+            return { jupyterUrl: jupyterUrl.replace(/\/+$/, ''), jupyterToken, session };
+        }
+
+        await new Promise((r) => setTimeout(r, 3000));
+        const pollRes = await fetch(`${KAGGLE_WEB}/api/i/kernels.KernelsService/GetKernelSession`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ kernelSlug: fullSlug }),
+        });
+        if (pollRes.ok) {
+            const pollData = await pollRes.json().catch(() => ({}));
+            session = pollData.kernelSession || pollData;
+        }
+    }
+
+    throw new Error(`Timed out waiting for interactive Kaggle session for ${fullSlug}`);
+}
+
+async function runCodeViaJupyterWs({ jupyterUrl, jupyterToken, cookie, scriptText }) {
+    const authHeaders = {
+        'Cookie': cookie,
+        ...(jupyterToken ? { 'Authorization': `token ${jupyterToken}` } : {}),
+    };
+
+    // Ensure a live Python kernel exists on the Jupyter server
+    const listRes = await fetch(`${jupyterUrl}/api/kernels`, { headers: authHeaders });
+    let kernels = listRes.ok ? await listRes.json().catch(() => []) : [];
+    let kernel = Array.isArray(kernels) && kernels.length > 0 ? kernels[0] : null;
+
+    if (!kernel?.id) {
+        const createRes = await fetch(`${jupyterUrl}/api/kernels`, {
+            method: 'POST',
+            headers: { ...authHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'python3' }),
+        });
+        if (!createRes.ok) {
+            const text = await createRes.text().catch(() => '');
+            throw new Error(`Jupyter kernel create failed (${createRes.status}): ${text.slice(0, 200)}`);
+        }
+        kernel = await createRes.json();
+    }
+
+    const wsBase = jupyterUrl.replace(/^http/i, 'ws');
+    const tokenQuery = jupyterToken ? `?token=${encodeURIComponent(jupyterToken)}` : '';
+    const wsUrl = `${wsBase}/api/kernels/${encodeURIComponent(kernel.id)}/channels${tokenQuery}`;
+
+    const msgId = crypto.randomUUID();
+    const sessionId = crypto.randomUUID();
+
+    await new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl, { headers: { Cookie: cookie } });
+        const timeout = setTimeout(() => {
+            ws.close();
+            reject(new Error('Jupyter WebSocket execute_request timed out'));
+        }, 20_000);
+
+        ws.on('open', () => {
+            ws.send(JSON.stringify({
+                header: {
+                    msg_id: msgId,
+                    username: 'absoracloud',
+                    session: sessionId,
+                    msg_type: 'execute_request',
+                    version: '5.3',
+                },
+                parent_header: {},
+                metadata: {},
+                content: {
+                    code: scriptText,
+                    silent: false,
+                    store_history: true,
+                    user_expressions: {},
+                    allow_stdin: false,
+                    stop_on_error: true,
+                },
+                channel: 'shell',
+            }));
+        });
+
+        ws.on('message', (raw) => {
+            try {
+                const msg = JSON.parse(raw.toString());
+                if (msg?.parent_header?.msg_id === msgId) {
+                    if (msg.msg_type === 'execute_input' || (msg.msg_type === 'status' && msg.content?.execution_state === 'busy')) {
+                        clearTimeout(timeout);
+                        ws.close();
+                        resolve({ started: true, kernelId: kernel.id });
+                    }
+                }
+            } catch (_) {}
+        });
+
+        ws.on('error', (err) => {
+            clearTimeout(timeout);
+            reject(err);
+        });
+    });
+
+    return { kernelId: kernel.id, jupyterUrl };
+}
+
+async function launchInteractiveOrFallback({ username, authHeader, kernelSlug, title, scriptText, isGpu }) {
+    const interactiveEnabled = process.env.KAGGLE_INTERACTIVE_MODE !== 'false';
+    const cookie = (process.env.KAGGLE_COOKIE || '').trim();
+
+    if (interactiveEnabled && cookie) {
+        try {
+            // Sync notebook metadata/code as .ipynb first unless explicitly skipped
+            if (process.env.KAGGLE_SKIP_PUSH !== 'true') {
+                await fetch(`${KAGGLE_API}/kernels/push`, {
+                    method: 'POST',
+                    headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        slug: `${username}/${kernelSlug}`,
+                        newTitle: title,
+                        text: buildNotebookIpynb(scriptText),
+                        language: 'python',
+                        kernelType: 'notebook',
+                        isPrivate: true,
+                        enableGpu: isGpu,
+                        enable_gpu: isGpu,
+                        enableInternet: true,
+                        enable_internet: true,
+                    }),
+                }).catch(() => {});
+            }
+
+            const { jupyterUrl, jupyterToken } = await startInteractiveSession({
+                username,
+                kernelSlug,
+                isGpu,
+                cookie,
+            });
+            const execResult = await runCodeViaJupyterWs({
+                jupyterUrl,
+                jupyterToken,
+                cookie,
+                scriptText,
+            });
+            console.log(`[Kaggle] Interactive session started & cells executed for ${username}/${kernelSlug} (kernel ${execResult.kernelId})`);
+            return { mode: 'interactive', slug: `${username}/${kernelSlug}`, ...execResult };
+        } catch (err) {
+            console.warn(`[Kaggle] Interactive launch failed for ${username}/${kernelSlug} (${err.message}); falling back to headless push.`);
+        }
+    } else if (interactiveEnabled && !cookie) {
+        console.warn('[Kaggle] KAGGLE_COOKIE is not set — falling back to headless kernels/push.');
+    }
 
     const res = await fetch(`${KAGGLE_API}/kernels/push`, {
         method: 'POST',
         headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
-        body: JSON.stringify(kernelPush),
+        body: JSON.stringify({
+            slug: `${username}/${kernelSlug}`,
+            newTitle: title,
+            text: scriptText,
+            language: 'python',
+            kernelType: 'script',
+            isPrivate: true,
+            enableGpu: isGpu,
+            enable_gpu: isGpu,
+            enableInternet: true,
+            enable_internet: true,
+        }),
     });
 
     if (!res.ok) {
@@ -57,6 +290,22 @@ export async function triggerKaggleKernel(sessionKey, userId, plan, config = {})
         throw new Error(`Kaggle kernel push failed (${res.status}): ${text}`);
     }
     return await res.json();
+}
+
+export async function triggerKaggleKernel(sessionKey, userId, plan, config = {}) {
+    const { username, authHeader } = getAuth();
+    const runnerId = config.runner_id || `devbox-runner-${sessionKey.slice(-8)}`;
+    const kernelSlug = buildKernelSlug('devbox', runnerId);
+    const isGpu = config.runtime !== 'cpu';
+
+    return launchInteractiveOrFallback({
+        username,
+        authHeader,
+        kernelSlug,
+        title: `AbsoraCloud DevBox Pool — ${runnerId}`,
+        scriptText: buildDevBoxScript(runnerId, sessionKey, userId, plan, config),
+        isGpu,
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -71,30 +320,14 @@ export async function triggerVPSKernel(sessionKey, userId, plan, config = {}) {
     const runnerId = config.runner_id || `vps-runner-${sessionKey.slice(-8)}`;
     const kernelSlug = buildKernelSlug('vps', runnerId);
 
-    const kernelPush = {
-        slug: `${username}/${kernelSlug}`,
-        newTitle: `AbsoraCloud VPS Pool — ${runnerId}`,
-        text: buildVPSScript(runnerId, sessionKey, userId, plan, config),
-        language: 'python',
-        kernelType: 'script',
-        isPrivate: true,
-        enableGpu: false,
-        enable_gpu: false,
-        enableInternet: true,
-        enable_internet: true,
-    };
-
-    const res = await fetch(`${KAGGLE_API}/kernels/push`, {
-        method: 'POST',
-        headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
-        body: JSON.stringify(kernelPush),
+    return launchInteractiveOrFallback({
+        username,
+        authHeader,
+        kernelSlug,
+        title: `AbsoraCloud VPS Pool — ${runnerId}`,
+        scriptText: buildVPSScript(runnerId, sessionKey, userId, plan, config),
+        isGpu: false,
     });
-
-    if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`Kaggle VPS kernel push failed (${res.status}): ${text}`);
-    }
-    return await res.json();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

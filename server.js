@@ -1,4 +1,6 @@
 // ── Root Server Entrypoint ──
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
 import fs from 'fs';
 import path from 'path';
 

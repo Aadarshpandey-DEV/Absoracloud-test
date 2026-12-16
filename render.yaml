@@ -57,6 +57,10 @@ services:
         sync: false
       - key: KAGGLE_KEY
         sync: false
+      - key: KAGGLE_COOKIE
+        sync: false
+      - key: KAGGLE_INTERACTIVE_MODE
+        value: "true"
       - key: PUSHER_APP_ID
         sync: false
       - key: PUSHER_KEY
