@@ -1,10 +1,33 @@
 {
-  "version": 2,
-  "cleanUrls": true,
-  "framework": null,
-  "buildCommand": null,
-  "outputDirectory": "apps/web",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "absoracloud-api": {
+      "root": ".",
+      "framework": "node",
+      "runtime": "node",
+      "buildCommand": "npm install"
+    },
+    "api": {
+      "root": "apps/api",
+      "framework": "express"
+    },
+    "render_server": {
+      "root": "render_server",
+      "runtime": "node"
+    }
+  },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "https://absoracloud-test.onrender.com/$1" }
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "api"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "absoracloud-api"
+      }
+    }
   ]
 }
