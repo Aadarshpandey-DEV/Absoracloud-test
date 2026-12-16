@@ -90,32 +90,68 @@ async function getKaggleWebHeaders(cookie) {
     };
 }
 
+async function postKaggleInternal(path, headers, body) {
+    const res = await fetch(`${KAGGLE_WEB}${path}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+    });
+    const text = await res.text().catch(() => '');
+    let data = null;
+    try { data = JSON.parse(text); } catch (_) {}
+    return { ok: res.ok, status: res.status, data, text };
+}
+
 async function startInteractiveSession({ username, kernelSlug, isGpu, cookie }) {
     const headers = await getKaggleWebHeaders(cookie);
     const fullSlug = `${username}/${kernelSlug}`;
 
-    const startRes = await fetch(`${KAGGLE_WEB}/api/i/kernels.KernelsService/StartKernelSession`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-            kernelSlug: fullSlug,
-            accelerator: isGpu ? 'GPU_TESLA_T4_X2' : 'NONE',
-            enableInternet: true,
-        }),
+    // 1. Resolve kernelId & kernelVersionId via GetKernelViewModel
+    let vm = await postKaggleInternal('/api/i/kernels.KernelsService/GetKernelViewModel', headers, {
+        userName: username,
+        kernelSlug,
     });
+    if (vm.status === 404) {
+        vm = await postKaggleInternal('/requests/KernelsService/GetKernelViewModel', headers, {
+            userName: username,
+            kernelSlug,
+        });
+    }
+    const kernelId = vm.data?.kernel?.id || vm.data?.kernelId || vm.data?.id;
+    const kernelVersionId = vm.data?.kernelVersion?.id || vm.data?.kernelVersionId || vm.data?.currentVersionId;
 
+    // 2. Get or Create interactive KernelSession
+    const sessionPayload = {
+        ...(kernelId ? { kernelId } : {}),
+        ...(kernelVersionId ? { kernelVersionId } : {}),
+        kernelSlug: fullSlug,
+        versionType: 'interactive',
+        accelerator: isGpu ? 'GPU_TESLA_T4_X2' : 'NONE',
+        enableInternet: true,
+    };
+
+    let startRes = await postKaggleInternal('/api/i/kernels.KernelsService/GetOrCreateKernelSession', headers, sessionPayload);
+    if (startRes.status === 404) {
+        startRes = await postKaggleInternal('/requests/KernelsService/GetOrCreateKernelSession', headers, sessionPayload);
+    }
     if (!startRes.ok) {
-        const text = await startRes.text().catch(() => '');
-        throw new Error(`StartKernelSession failed (${startRes.status}): ${text.slice(0, 300)}`);
+        let createRes = await postKaggleInternal('/api/i/kernels.KernelsService/CreateKernelSession', headers, sessionPayload);
+        if (createRes.status === 404) {
+            createRes = await postKaggleInternal('/requests/KernelsService/CreateKernelSession', headers, sessionPayload);
+        }
+        startRes = createRes;
     }
 
-    const startData = await startRes.json().catch(() => ({}));
-    let session = startData.kernelSession || startData;
+    if (!startRes.ok) {
+        throw new Error(`Kaggle interactive session failed (${startRes.status}): ${(startRes.text || '').slice(0, 300)}`);
+    }
 
-    // Poll until Jupyter proxy URL & auth token are ready (max ~90s)
+    let session = startRes.data?.kernelSession || startRes.data?.result || startRes.data || {};
+
+    // 3. Poll until Jupyter proxy URL & auth token are ready (max ~90s)
     for (let attempt = 1; attempt <= 30; attempt++) {
-        const jupyterUrl = session?.url || session?.jupyterUrl || session?.proxyUrl;
-        const jupyterToken = session?.token || session?.authToken || '';
+        const jupyterUrl = session?.url || session?.jupyterUrl || session?.proxyUrl || session?.notebookUrl;
+        const jupyterToken = session?.token || session?.authToken || session?.jupyterToken || '';
         const state = String(session?.status || session?.state || '').toUpperCase();
 
         if (jupyterUrl && (!state || state === 'RUNNING' || state === 'IDLE' || state === 'READY')) {
@@ -123,14 +159,13 @@ async function startInteractiveSession({ username, kernelSlug, isGpu, cookie }) 
         }
 
         await new Promise((r) => setTimeout(r, 3000));
-        const pollRes = await fetch(`${KAGGLE_WEB}/api/i/kernels.KernelsService/GetKernelSession`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ kernelSlug: fullSlug }),
-        });
-        if (pollRes.ok) {
-            const pollData = await pollRes.json().catch(() => ({}));
-            session = pollData.kernelSession || pollData;
+        const pollPayload = kernelId ? { kernelId } : { kernelSlug: fullSlug };
+        let pollRes = await postKaggleInternal('/api/i/kernels.KernelsService/GetOrCreateKernelSession', headers, pollPayload);
+        if (pollRes.status === 404) {
+            pollRes = await postKaggleInternal('/requests/KernelsService/GetOrCreateKernelSession', headers, pollPayload);
+        }
+        if (pollRes.ok && pollRes.data) {
+            session = pollRes.data.kernelSession || pollRes.data.result || pollRes.data;
         }
     }
 
@@ -327,7 +362,7 @@ export async function triggerKaggleKernel(sessionKey, userId, plan, config = {})
         username,
         authHeader,
         kernelSlug,
-        title: `AbsoraCloud DevBox Pool — ${runnerId}`,
+        title: `AbsoraCloud DevBox Pool — ${runnerId} (${crypto.randomUUID().slice(0, 6)})`,
         scriptText: buildDevBoxScript(runnerId, sessionKey, userId, plan, config),
         isGpu,
     });
@@ -349,7 +384,7 @@ export async function triggerVPSKernel(sessionKey, userId, plan, config = {}) {
         username,
         authHeader,
         kernelSlug,
-        title: `AbsoraCloud VPS Pool — ${runnerId}`,
+        title: `AbsoraCloud VPS Pool — ${runnerId} (${crypto.randomUUID().slice(0, 6)})`,
         scriptText: buildVPSScript(runnerId, sessionKey, userId, plan, config),
         isGpu: false,
     });
